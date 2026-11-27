@@ -397,6 +397,30 @@ cell URI; an overridden `textDocument/publishDiagnostics` handler maps
 them to buffer rows and accumulates across cells so each server's
 findings coexist correctly.
 
+Requests go the other way. Neovim addresses hover, signature help,
+completion, go-to-definition/declaration/type/implementation, references
+and document highlights to the notebook buffer's `file://` URI, which these
+servers never opened. jupynvim re-addresses each one to the code cell under
+the cursor (cell URI plus cell-relative line), pushing any edits the server
+hasn't seen yet first, and shifts the line numbers in the reply back to
+buffer rows; locations inside another cell are pointed back at the
+notebook buffer. Other `textDocument/*` requests still get an empty reply.
+
+basedpyright (and pyright) are notebook-aware too, with two differences.
+Their `notebookSelector` pins `scheme = "file"`, and they look cells up
+under the notebook's `file://` URI, so they are given that URI instead of
+the virtual `jupynvim:` one `ty` needs (cell URIs are the same either way).
+And they report diagnostics only when pulled, so Neovim's
+`textDocument/diagnostic` pull for the notebook is answered by pulling each
+code cell and merging the reports in buffer rows. `ty` and ruff keep
+pushing per cell, and are never pulled per cell.
+
+Known basedpyright limitation (1.40.x): with `diagnosticMode =
+"openFilesOnly"` its pull handler returns an empty report for anything that
+wasn't opened with `textDocument/didOpen`, which notebook cells never are, so
+notebook diagnostics only appear with `diagnosticMode = "workspace"`. Hover,
+completion and the rest work in either mode.
+
 ## Architecture
 
 ```

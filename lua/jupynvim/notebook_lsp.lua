@@ -44,6 +44,7 @@ local M = {}
 --   cell_text_documents = { { uri, languageId, version, text } },
 --   cell_uri_to_id = { [cell_uri] = cell_id },           -- for diagnostic mapping
 --   client_ids = { ... },                                -- clients we registered with
+--   client_uris = { [client_id] = notebook URI },        -- see notebook_uri_for_client
 -- }
 local state = {}
 
@@ -51,6 +52,22 @@ local function notebook_uri_for(path)
   if not path or path == "" then return nil end
   -- Strip drive letter on windows? Path is absolute; just prefix the scheme.
   return "jupynvim:" .. path
+end
+
+-- The notebook URI a given client is told about. basedpyright/pyright pin
+-- `scheme = "file"` in their notebookSelector and look cells up under
+-- Uri.file(<cell path>): with the jupynvim: URI the cells still open, but
+-- every request and diagnostic addressed to a cell URI misses them. Servers
+-- that don't pin a scheme (ty, ruff) keep the virtual URI, for the reason in
+-- the header. Cell URIs are the same either way (cell_uri drops the scheme).
+local function notebook_uri_for_client(path, client)
+  local sync = client.server_capabilities.notebookDocumentSync
+  for _, sel in ipairs(type(sync) == "table" and sync.notebookSelector or {}) do
+    if type(sel.notebook) == "table" and sel.notebook.scheme == "file" then
+      return vim.uri_from_fname(path)
+    end
+  end
+  return notebook_uri_for(path)
 end
 
 local function cell_uri(notebook_uri, cell_id)
@@ -116,6 +133,186 @@ local function buf_line_for_cell(buf, target_cell_uri, cell_line)
   return nil
 end
 
+-- ---------- request translation ----------
+--
+-- Neovim addresses requests to the notebook buffer's file:// URI, which a
+-- notebook-aware server never opened (it only knows the cell URIs). Position
+-- requests that make sense within one cell are re-addressed to the code cell
+-- under the cursor, and line numbers in the reply are shifted back to buffer
+-- rows. Columns need no mapping: cell lines sit verbatim in the buffer.
+-- Diagnostic pulls are fanned out over the cells (pull_cells). Everything
+-- else (formatting, semantic tokens, code actions, rename, ...) still gets
+-- an empty reply.
+local TRANSLATED = {
+  ["textDocument/hover"] = true,
+  ["textDocument/signatureHelp"] = true,
+  ["textDocument/completion"] = true,
+  ["textDocument/definition"] = true,
+  ["textDocument/declaration"] = true,
+  ["textDocument/typeDefinition"] = true,
+  ["textDocument/implementation"] = true,
+  ["textDocument/references"] = true,
+  ["textDocument/documentHighlight"] = true,
+}
+
+local function buf_for_uri(uri)
+  for b, _ in pairs(state) do
+    if vim.api.nvim_buf_is_valid(b) and vim.uri_from_bufnr(b) == uri then return b end
+  end
+end
+
+-- Push edits not yet sent to the server. Completion fires from TextChangedI
+-- handlers that can run before ours, so the server could miss the last
+-- keystroke; on_text_change is a no-op when nothing changed.
+local function flush(buf)
+  local nb = require("jupynvim.notebook").get(buf)
+  if not nb then return end
+  nb:sync_from_buffer()
+  M.on_text_change(buf, nb)
+  return nb
+end
+
+-- Cell URI and first buffer row (0-based) of the code cell holding `row`.
+local function code_cell_at(buf, nb, row)
+  local s = state[buf]
+  local _, ranges = nb:to_lines()
+  for _, r in ipairs(ranges) do
+    if row >= r.start and row < r.stop then
+      if r.type ~= "code" then return end
+      return cell_uri(s.notebook_uri, r.id), r.start
+    end
+  end
+end
+
+-- Shift a Range, or an { insert, replace } pair of them, by `delta` lines.
+local function shift(range, delta)
+  if type(range) ~= "table" then return end
+  if range.insert then
+    shift(range.insert, delta)
+    shift(range.replace, delta)
+  elseif range.start then
+    range.start.line = range.start.line + delta
+    range["end"].line = range["end"].line + delta
+  end
+end
+
+-- TextEdit has .range, InsertReplaceEdit has .insert/.replace; shift() takes both.
+local function shift_item(item, delta)
+  if item.textEdit then shift(item.textEdit.range or item.textEdit, delta) end
+  for _, e in ipairs(item.additionalTextEdits or {}) do shift(e.range, delta) end
+end
+
+local function shift_completion(result, delta)
+  if type(result) ~= "table" then return end
+  for _, item in ipairs(result.items or result) do shift_item(item, delta) end
+  if result.itemDefaults then shift(result.itemDefaults.editRange, delta) end
+end
+
+-- Location / LocationLink: one pointing at a cell moves to the notebook
+-- buffer (rows offset by that cell's start); real files are left alone.
+local function map_location(buf, loc, delta)
+  local key = loc.targetUri and "targetUri" or "uri"
+  shift(loc.originSelectionRange, delta)
+  local first = state[buf].cell_uri_to_id[loc[key]] and buf_line_for_cell(buf, loc[key], 0)
+  if not first then return end
+  loc[key] = vim.uri_from_bufnr(buf)
+  shift(loc.range, first - 1)
+  shift(loc.targetRange, first - 1)
+  shift(loc.targetSelectionRange, first - 1)
+end
+
+local function map_result(buf, method, result, delta)
+  if type(result) ~= "table" then return result end
+  if method == "textDocument/hover" then
+    shift(result.range, delta)
+  elseif method == "textDocument/completion" then
+    shift_completion(result, delta)
+  elseif method == "textDocument/documentHighlight" then
+    for _, h in ipairs(result) do shift(h.range, delta) end
+  elseif method ~= "textDocument/signatureHelp" then -- go-to-* and references
+    if result.uri or result.targetUri then
+      map_location(buf, result, delta)
+    else
+      for _, loc in ipairs(result) do map_location(buf, loc, delta) end
+    end
+  end
+  return result
+end
+
+-- Re-address `params` (aimed at the notebook buffer `buf`) to the cell under
+-- its position. Returns the cell's params and its buffer row offset, or nil
+-- when the position isn't in a code cell.
+local function to_cell(buf, params)
+  if not params.position then return end
+  local nb = flush(buf)
+  if not nb then return end
+  local uri, first = code_cell_at(buf, nb, params.position.line)
+  if not uri then return end
+  local p = vim.deepcopy(params)
+  p.textDocument.uri = uri
+  p.position.line = params.position.line - first
+  return p, first
+end
+
+local function resolve_handler(self, method, handler)
+  return handler or (self.handlers and self.handlers[method]) or vim.lsp.handlers[method]
+end
+
+-- Wrap `handler` (or the client's default for `method`) so the reply goes
+-- through `map` and its context shows the request as the caller made it.
+-- (completionItem/resolve needs nothing: the server echoes back the item it
+-- is sent, whose edits we already shifted to buffer rows.)
+local function wrap_handler(self, method, handler, bufnr, params, map)
+  handler = resolve_handler(self, method, handler)
+  if not handler then return nil end
+  return function(err, result, ctx, config)
+    ctx = vim.tbl_extend("force", ctx or {}, { bufnr = bufnr, params = params })
+    return handler(err, map(result), ctx, config)
+  end
+end
+
+-- Diagnostics. The pyright family (the servers given the file:// notebook
+-- URI) registers textDocument/diagnostic and then reports only when pulled,
+-- so Neovim's pull for the notebook buffer is answered by pulling every code
+-- cell and merging the reports in buffer rows. ty and ruff push per cell
+-- through the publishDiagnostics handler instead (and ty panics on a pull for
+-- a cell URI, see on_attach), so their pulls keep the empty reply.
+local function pulls_cells(buf, client_id)
+  local uri = state[buf].client_uris and state[buf].client_uris[client_id]
+  return uri ~= nil and uri:sub(1, 5) == "file:"
+end
+
+local function pull_cells(self, request, buf, params, handler, bufnr)
+  local method = "textDocument/diagnostic"
+  handler = resolve_handler(self, method, handler)
+  local nb = flush(buf)
+  if not (handler and nb) then return true, 0 end
+  local s = state[buf]
+  local _, ranges = nb:to_lines()
+  local cells = vim.tbl_filter(function(r) return r.type == "code" end, ranges)
+  local items, pending = {}, #cells
+  local function finish()
+    handler(nil, { kind = "full", items = items },
+      { client_id = self.id, method = method, bufnr = buf, params = params }, nil)
+  end
+  if pending == 0 then
+    vim.schedule(finish)
+    return true, 0
+  end
+  for _, r in ipairs(cells) do
+    request(self, method, { textDocument = { uri = cell_uri(s.notebook_uri, r.id) }, identifier = params.identifier },
+      function(_, result)
+        for _, d in ipairs(result and result.items or {}) do
+          shift(d.range, r.start)
+          items[#items + 1] = d
+        end
+        pending = pending - 1
+        if pending == 0 then finish() end
+      end, bufnr)
+  end
+  return true, 0
+end
+
 -- Wrap a client's notify so textDocument/* notifications targeting any of
 -- the listed buffer URIs are silently dropped. The client keeps receiving
 -- notebookDocument/* messages we send via the same notify, which sidesteps
@@ -147,36 +344,38 @@ local function install_notify_wrapper(client_id, suppressed_uri)
   -- Wrap request the same way. Cursor moves and many other events trigger
   -- textDocument/* requests (hover, documentHighlight, codeAction, etc.).
   -- Letting these reach the server with an unknown URI gives -32602
-  -- "Document is not open in the session" on every move.
+  -- "Document is not open in the session" on every move. The ones in
+  -- TRANSLATED, and pyright-family diagnostic pulls, are re-addressed to the
+  -- cells instead (see above).
   local original_request = client.request
   client.request = function(self, method, params, handler, bufnr)
     if type(method) == "string" and method:sub(1, 13) == "textDocument/" then
       local uri = params and params.textDocument and params.textDocument.uri
-      if uri then
-        for _, s in ipairs(suppressed) do
-          if uri == s then
-            -- Find the buffer for this URI so handlers that assert on
-            -- ctx.bufnr (e.g. vim/lsp/semantic_tokens.lua) don't crash.
-            local target_buf
-            for b, _ in pairs(state) do
-              if vim.api.nvim_buf_is_valid(b) and vim.uri_from_bufnr(b) == uri then
-                target_buf = b
-                break
-              end
-            end
-            if handler then
-              vim.schedule(function()
-                handler(nil, nil, {
-                  client_id = self.id,
-                  method = method,
-                  bufnr = target_buf or vim.api.nvim_get_current_buf(),
-                  params = params,
-                }, nil)
-              end)
-            end
-            return true, 0
-          end
+      if uri and vim.tbl_contains(suppressed, uri) then
+        -- Find the buffer for this URI so handlers that assert on
+        -- ctx.bufnr (e.g. vim/lsp/semantic_tokens.lua) don't crash.
+        local target_buf = buf_for_uri(uri)
+        if target_buf and method == "textDocument/diagnostic" and pulls_cells(target_buf, self.id) then
+          return pull_cells(self, original_request, target_buf, params, handler, bufnr)
         end
+        local cell_params, delta
+        if target_buf and TRANSLATED[method] then cell_params, delta = to_cell(target_buf, params) end
+        if cell_params then
+          return original_request(self, method, cell_params, wrap_handler(self, method, handler, target_buf, params, function(r)
+            return map_result(target_buf, method, r, delta)
+          end), bufnr)
+        end
+        if handler then
+          vim.schedule(function()
+            handler(nil, nil, {
+              client_id = self.id,
+              method = method,
+              bufnr = target_buf or vim.api.nvim_get_current_buf(),
+              params = params,
+            }, nil)
+          end)
+        end
+        return true, 0
       end
     end
     return original_request(self, method, params, handler, bufnr)
@@ -271,6 +470,7 @@ function M.on_attach(buf, nb, client)
       cell_text_documents = cell_text_documents,
       cell_uri_to_id = uri_to_id,
       client_ids = {},
+      client_uris = {},
     }
     state[buf] = s
   end
@@ -285,6 +485,7 @@ function M.on_attach(buf, nb, client)
     end
   end
   table.insert(s.client_ids, client.id)
+  s.client_uris[client.id] = notebook_uri_for_client(nb_path, client)
 
   install_diagnostic_handler(client.id)
 
@@ -308,7 +509,7 @@ function M.on_attach(buf, nb, client)
 
   client:notify("notebookDocument/didOpen", {
     notebookDocument = {
-      uri = s.notebook_uri,
+      uri = s.client_uris[client.id],
       notebookType = "jupyter-notebook",
       version = s.notebook_version,
       cells = s.notebook_cells,
@@ -319,8 +520,10 @@ function M.on_attach(buf, nb, client)
   -- per its source comment in crates/ty_server/src/server/api/diagnostics.rs.
   -- Sending textDocument/diagnostic for a cell URI panics ty's handler
   -- (LspDiagnostics::NotebookDocument hits expect_text_document → panic!).
-  -- So we don't pull for cells. ty's push path comes through our overridden
-  -- publishDiagnostics handler the same way basedpyright's does.
+  -- So we don't pull for cells from ty: its (and ruff's) push path comes
+  -- through our overridden publishDiagnostics handler. basedpyright only
+  -- answers pulls, so for the pyright family the notebook pull is fanned
+  -- out over the cells (pull_cells).
 end
 
 -- Public: called from init.lua's TextChanged autocmd. Diffs cells against
@@ -411,7 +614,7 @@ function M.on_text_change(buf, nb)
     local client = vim.lsp.get_client_by_id(cid)
     if client then
       client:notify("notebookDocument/didChange", {
-        notebookDocument = { uri = s.notebook_uri, version = s.notebook_version },
+        notebookDocument = { uri = s.client_uris[cid] or s.notebook_uri, version = s.notebook_version },
         change = change_event,
       })
     end
@@ -435,7 +638,7 @@ function M.on_close(buf)
     local client = vim.lsp.get_client_by_id(cid)
     if client then
       client:notify("notebookDocument/didClose", {
-        notebookDocument = { uri = s.notebook_uri },
+        notebookDocument = { uri = s.client_uris[cid] or s.notebook_uri },
         cellTextDocuments = cell_doc_ids,
       })
     end
